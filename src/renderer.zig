@@ -908,12 +908,28 @@ pub const MeshSelection = struct { // MARK: MeshSelection
 	}
 
 	var posBeforeBlock: Vec3i = undefined;
-	var neighborOfSelection: chunk.Neighbor = undefined;
-	pub var selectedBlockPos: ?Vec3i = null;
-	var lastSelectedBlockPos: Vec3i = undefined;
-	var currentBlockProgress: f32 = 0;
-	var currentSwingProgress: f32 = 0;
-	var currentSwingTime: f32 = 0;
+var neighborOfSelection: chunk.Neighbor = undefined;
+pub var selectedBlockPos: ?Vec3i = null;
+var lastSelectedBlockPos: ?Vec3i = null;
+var currentBlockProgress: f32 = 0;
+var currentSwingProgress: f32 = 0;
+var currentSwingTime: f32 = 0;
+var lastSelectedItem: main.items.Item = .null;
+
+const INEFFECTIVE_TOOL_DAMAGE_MULTIPLIER: f32 = 0.3;
+const INEFFECTIVE_TOOL_TIME_MULTIPLIER: f32 = 1.5;
+const HAND_DAMAGE_PENALTY_FOR_INEFFECTIVE_TOOL: f32 = 0.8;
+
+pub fn resetBlockBreakingProgress() void {
+	if (lastSelectedBlockPos) |pos| {
+		mesh_storage.removeBreakingAnimation(pos);
+	}
+	currentBlockProgress = 0;
+	currentSwingProgress = 0;
+	currentSwingTime = 0;
+	lastSelectedBlockPos = null;
+	lastSelectedItem = .null;
+}
 	var selectionMin: Vec3f = undefined;
 	var selectionMax: Vec3f = undefined;
 	var selectionNormal: Vec3f = undefined;
@@ -982,7 +998,9 @@ pub const MeshSelection = struct { // MARK: MeshSelection
 				}
 			}
 		}
-		// TODO: Test entities
+		if (selectedBlockPos == null) {
+			resetBlockBreakingProgress();
+		}
 	}
 
 	fn canPlaceBlock(pos: Vec3i, block: main.blocks.Block) bool {
@@ -1054,6 +1072,27 @@ pub const MeshSelection = struct { // MARK: MeshSelection
 		}
 	}
 
+	fn itemsEqual(a: main.items.Item, b: main.items.Item) bool {
+		if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+
+		switch (a) {
+			.baseItem => |aBase| {
+				if (b == .baseItem) {
+					return aBase == b.baseItem;
+				}
+			},
+			.proceduralItem => |aProc| {
+				if (b == .proceduralItem) {
+					return aProc == b.proceduralItem;
+				}
+			},
+			.null => {
+				return b == .null;
+			},
+		}
+		return false;
+	}
+
 	pub fn breakBlock(inventory: main.items.Inventory.ClientInventory, slot: u32, deltaTime: f64) void {
 		if (selectedBlockPos) |selectedPos| {
 			const stack = inventory.getStack(slot);
@@ -1064,13 +1103,26 @@ pub const MeshSelection = struct { // MARK: MeshSelection
 				return;
 			}
 
-			if (@reduce(.Or, lastSelectedBlockPos != selectedPos)) {
-				mesh_storage.removeBreakingAnimation(lastSelectedBlockPos);
+			const blockChanged = blk: {
+				if (lastSelectedBlockPos) |lastPos| {
+					break :blk @reduce(.Or, lastPos != selectedPos);
+				}
+				break :blk true;
+			};
+
+			const itemChanged = !itemsEqual(lastSelectedItem, stack.item);
+
+			if (blockChanged or itemChanged) {
+				if (lastSelectedBlockPos) |lastPos| {
+					mesh_storage.removeBreakingAnimation(lastPos);
+				}
 				currentSwingProgress = 0;
 				currentSwingTime = 0;
-				lastSelectedBlockPos = selectedPos;
 				currentBlockProgress = 0;
+				lastSelectedBlockPos = selectedPos;
+				lastSelectedItem = stack.item;
 			}
+
 			const block = mesh_storage.getBlockFromRenderThread(selectedPos[0], selectedPos[1], selectedPos[2]) orelse return;
 			const holdingTargetedBlock = stack.item == .baseItem and stack.item.baseItem.block() == block.typ;
 			if ((block.hasTag(.fluid) or block.hasTag(.air)) and !holdingTargetedBlock) return;
@@ -1079,52 +1131,58 @@ pub const MeshSelection = struct { // MARK: MeshSelection
 
 			main.sync.ClientSide.mutex.lock();
 			if (!game.Player.isCreative()) {
-				var damage: f32 = main.game.Player.defaultBlockDamage;
-				const isProceduralItem = stack.item == .proceduralItem;
-				if (isProceduralItem) {
-					damage = stack.item.proceduralItem.getBlockDamage(block);
-				}
-				damage -= block.blockResistance();
-				if (damage > 0) {
-					const swingTime = if (isProceduralItem and stack.item.proceduralItem.isEffectiveOn(block)) 1.0/stack.item.proceduralItem.getProperty(.swingSpeed) else 0.5;
+				const damageResult = calculateBlockDamage(stack.item, block);
+
+				if (damageResult.damage > 0) {
+					const swingTime = damageResult.swingTime;
+
 					if (currentSwingTime > swingTime) {
 						currentSwingProgress = 0;
 						currentSwingTime = 0;
 					}
+
 					if (currentSwingTime == 0) {
-						const swings = @ceil(block.blockHealth()/damage);
-						const damagePerSwing = block.blockHealth()/swings;
-						currentSwingTime = damagePerSwing/damage*swingTime;
+						const swings = @ceil(block.blockHealth() / damageResult.damage);
+						const damagePerSwing = block.blockHealth() / swings;
+						currentSwingTime = damagePerSwing / damageResult.damage * swingTime;
 					}
+
 					currentSwingProgress += @floatCast(deltaTime);
+
 					while (currentSwingProgress > currentSwingTime) {
 						currentSwingProgress -= currentSwingTime;
-						currentBlockProgress += damage*currentSwingTime/swingTime/block.blockHealth();
+						currentBlockProgress += damageResult.damage * currentSwingTime / swingTime / block.blockHealth();
+
 						if (currentBlockProgress > 0.9999) break;
-						const swings = @ceil(block.blockHealth()/damage);
-						const damagePerSwing = block.blockHealth()/swings;
-						currentSwingTime = damagePerSwing/damage*swingTime;
+
+						const swings = @ceil(block.blockHealth() / damageResult.damage);
+						const damagePerSwing = block.blockHealth() / swings;
+						currentSwingTime = damagePerSwing / damageResult.damage * swingTime;
 					}
+
 					if (currentBlockProgress < 0.9999) {
-						mesh_storage.removeBreakingAnimation(lastSelectedBlockPos);
+						mesh_storage.removeBreakingAnimation(selectedPos);
 						if (currentBlockProgress != 0) {
-							mesh_storage.addBreakingAnimation(lastSelectedBlockPos, currentBlockProgress);
+							mesh_storage.addBreakingAnimation(selectedPos, currentBlockProgress);
 						}
 						main.sync.ClientSide.mutex.unlock();
-
 						return;
 					} else {
 						currentSwingProgress = 0;
-						mesh_storage.removeBreakingAnimation(lastSelectedBlockPos);
+						mesh_storage.removeBreakingAnimation(selectedPos);
 						currentBlockProgress = 0;
 						currentSwingTime = 0;
 					}
 				} else {
+					mesh_storage.removeBreakingAnimation(selectedPos);
+					currentSwingProgress = 0;
+					currentSwingTime = 0;
+					currentBlockProgress = 0;
 					main.sync.ClientSide.mutex.unlock();
 					return;
 				}
 			} else {
-				mesh_storage.removeBreakingAnimation(lastSelectedBlockPos);
+				mesh_storage.removeBreakingAnimation(selectedPos);
 			}
 
 			var newBlock = block;
@@ -1134,6 +1192,57 @@ pub const MeshSelection = struct { // MARK: MeshSelection
 			if (newBlock != block) {
 				updateBlockAndSendUpdate(inventory, slot, selectedPos, block, newBlock);
 			}
+		}
+	}
+
+	const DamageResult = struct {
+		damage: f32,
+		swingTime: f32,
+		isEffective: bool,
+	};
+
+	fn calculateBlockDamage(item: main.items.Item, block: main.blocks.Block) DamageResult {
+		const defaultSwingTime: f32 = 0.5;
+		const handDamage: f32 = main.game.Player.defaultBlockDamage;
+		const blockResistance: f32 = block.blockResistance();
+
+		switch (item) {
+			.proceduralItem => |tool| {
+				const isToolEffective = tool.isEffectiveOn(block);
+				const rawToolDamage = tool.getBlockDamage(block);
+				const toolSwingSpeed = tool.getProperty(.swingSpeed);
+				const toolSwingTime = if (toolSwingSpeed > 0) 1.0 / toolSwingSpeed else defaultSwingTime;
+
+				if (isToolEffective) {
+					const netDamage = @max(rawToolDamage - blockResistance, 0.0);
+					return DamageResult{
+						.damage = netDamage,
+						.swingTime = toolSwingTime,
+						.isEffective = true,
+					};
+				} else {
+					const netHandDamage = @max(handDamage - blockResistance, 0.0);
+					const penalizedToolDamage = @max(rawToolDamage * INEFFECTIVE_TOOL_DAMAGE_MULTIPLIER - blockResistance, 0.0);
+					const penalizedHandDamage = @max(handDamage * HAND_DAMAGE_PENALTY_FOR_INEFFECTIVE_TOOL - blockResistance, 0.0);
+
+					const finalDamage = @max(@max(penalizedToolDamage, penalizedHandDamage), 0.0);
+					const penalizedSwingTime = @max(toolSwingTime * INEFFECTIVE_TOOL_TIME_MULTIPLIER, defaultSwingTime);
+
+					return DamageResult{
+						.damage = finalDamage,
+						.swingTime = penalizedSwingTime,
+						.isEffective = false,
+					};
+				}
+			},
+			else => {
+				const netHandDamage = @max(handDamage - blockResistance, 0.0);
+				return DamageResult{
+					.damage = netHandDamage,
+					.swingTime = defaultSwingTime,
+					.isEffective = false,
+				};
+			},
 		}
 	}
 

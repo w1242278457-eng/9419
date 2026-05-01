@@ -456,6 +456,7 @@ pub fn pressBreak(_: main.Window.Key.Modifiers) void {
 
 pub fn releaseBreak(_: main.Window.Key.Modifiers) void {
 	nextBlockBreakTime = null;
+	renderer.MeshSelection.resetBlockBreakingProgress();
 }
 
 pub fn pressAcquireSelectedBlock(_: main.Window.Key.Modifiers) void {
